@@ -1,0 +1,37 @@
+# 転送元フォルダパス（\記号は「\\」と入力してください）
+source_dir: "\\\\192.168.0.1\\rec"
+# 転送先フォルダパス（\記号は「\\」と入力してください）
+dest_dir: "D:\\rec(remote-server)"
+
+# 1日あたり転送上限
+daily_limit_gb: 30
+
+# 帯域制限 MB/s
+# 0 = 制限なし
+bandwidth_limit_mb_per_sec: 0
+
+# コピー後に最低限残す空き容量
+min_free_space_gb: 100
+
+# 録画中回避
+min_age_minutes: 60
+
+# コピー後に元ファイル削除
+delete_source: true
+
+# .ts に付随して転送するファイル
+sidecar_suffixes:
+  - ".err"
+  - ".program.txt"
+
+# 転送対象選択方式
+# fit    : 容量上限ギリギリに収まるように順不同で選ぶ
+# oldest : 古い順に選ぶ
+selection_mode: "fit"
+
+# コピー失敗時のリトライ
+copy_max_retries: 5
+copy_retry_wait_seconds: 10
+
+log_dir: "./logs"
+db_path: "./mover.db"
