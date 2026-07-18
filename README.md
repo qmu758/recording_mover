@@ -1,4 +1,4 @@
-# Recording Mover v1.0
+# Recording Mover v1.1
 
 Windows環境で、VPN経由で接続されたリモート録画サーバーの録画ファイルを、自宅サーバーへ毎日自動転送するためのPythonスクリプトです。
 
@@ -36,6 +36,7 @@ recording_mover
 ├─ mover.py
 ├─ config.yaml
 ├─ requirements.txt
+├─ LICENSE
 ├─ mover.db           ← 初回実行時に自動生成
 │
 └─ logs
@@ -61,6 +62,28 @@ recording_mover
 | copy_max_retries           | コピー失敗時リトライ回数   |
 | copy_retry_wait_seconds    | リトライ待機時間       |
 | sidecar_suffixes           | 関連ファイル         |
+| discord_webhook_url        | Discord Webhook URL（空欄で無効） |
+
+---
+
+## Discord通知
+
+Discordチャンネルの「連携サービス」からWebhookを作成し、`config.yaml`へURLを設定すると、コンソールと`logs/mover.log`へ出力されるすべてのログ（INFO以上）がDiscordへEmbed形式で通知されます。
+
+* 正常時（INFO・WARNING）：緑色のEmbed
+* エラー時（ERROR・CRITICAL）：赤色のEmbed
+
+```yaml
+discord_webhook_url: "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN"
+```
+
+通知を使用しない場合は空文字のままにしてください。
+
+```yaml
+discord_webhook_url: ""
+```
+
+Discordへの通知に失敗しても、ファイル転送処理は継続します。Webhook URLは第三者へ公開しないでください。
 
 ---
 
@@ -368,6 +391,14 @@ logs/mover.log
 
 を確認してください。
 
+転送先に指定したフォルダが存在しない場合は、異常終了せず次のようなエラーが`logs/mover.log`に残ります。
+
+```text
+destination directory not found: D:\rec(remote-server)
+```
+
+転送先がフォルダではない場合やアクセスできない場合も、原因がログへ記録されます。
+
 コピー途中で失敗した場合でも
 
 ```
@@ -380,7 +411,13 @@ logs/mover.log
 
 ## バージョン
 
-Recording Mover v1.0
+Recording Mover v1.1
+
+v1.1で追加した機能
+
+* Discord Webhookによる全ログ通知
+* 転送先が存在しない場合のエラーログ出力
+* LICENSE追加
 
 主な機能
 

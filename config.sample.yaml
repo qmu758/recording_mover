@@ -33,5 +33,9 @@ selection_mode: "fit"
 copy_max_retries: 5
 copy_retry_wait_seconds: 10
 
+# Discord通知（空文字の場合は無効）
+# 例: "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN"
+discord_webhook_url: ""
+
 log_dir: "./logs"
 db_path: "./mover.db"

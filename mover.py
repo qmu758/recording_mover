@@ -7,6 +7,8 @@ import sqlite3
 import os
 import sys
 import msvcrt
+import json
+import urllib.request
 from datetime import datetime
 
 BASE_DIR = Path(__file__).parent
@@ -26,6 +28,8 @@ config = load_config()
 SOURCE_DIR = Path(config["source_dir"])
 DEST_DIR = Path(config["dest_dir"])
 
+# 設定ファイルでは読みやすいGB・MB単位を使い、内部では比較しやすい
+# バイト単位へ変換して扱う（本プログラムでは1GB = 1000^3バイト）。
 DAILY_LIMIT_BYTES = int(float(config["daily_limit_gb"]) * 1000**3)
 
 BANDWIDTH_LIMIT_BPS = int(
@@ -62,6 +66,10 @@ COPY_RETRY_WAIT_SECONDS = int(
     config.get("copy_retry_wait_seconds", 10)
 )
 
+DISCORD_WEBHOOK_URL = str(
+    config.get("discord_webhook_url", "") or ""
+).strip()
+
 LOG_DIR = BASE_DIR / config.get("log_dir", "logs")
 LOG_DIR.mkdir(exist_ok=True)
 
@@ -78,9 +86,92 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 
+
+class DiscordWebhookHandler(logging.Handler):
+    """通常のログレコードをDiscord Webhookへ転送するハンドラー。"""
+
+    def __init__(self, webhook_url: str, timeout: int = 10):
+        super().__init__()
+        self.webhook_url = webhook_url
+        self.timeout = timeout
+
+    def emit(self, record):
+        try:
+            # ファイルログと同じ形式へ整形してからDiscord Embed用JSONを作る。
+            message = self.format(record)
+
+            # Embedのdescription上限は4,096文字なので、コードブロック分を
+            # 見込んで3,900文字までに切り詰める。
+            if len(message) > 3900:
+                message = message[:3897] + "..."
+
+            is_error = record.levelno >= logging.ERROR
+
+            # Discordの色は10進数のRGB値で指定する。
+            # ERROR以上は赤、それ以外のログは正常通知として緑にする。
+            color = 0xE74C3C if is_error else 0x2ECC71
+            title = (
+                "Recording Mover - エラー"
+                if is_error
+                else "Recording Mover - 正常"
+            )
+
+            payload = json.dumps(
+                {
+                    "embeds": [
+                        {
+                            "title": title,
+                            "description": (
+                                f"```text\n{message}\n```"
+                            ),
+                            "color": color,
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+            request = urllib.request.Request(
+                self.webhook_url,
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "recording-mover/1.1",
+                },
+                method="POST",
+            )
+
+            with urllib.request.urlopen(
+                request,
+                timeout=self.timeout,
+            ):
+                pass
+
+        except Exception as e:
+            # ここでloggingを使うと、このハンドラーが再度呼ばれて無限ループに
+            # なるため、Discordの障害は標準エラーへ直接表示する。
+            try:
+                sys.stderr.write(
+                    f"Discord log notification failed: {e}\n"
+                )
+            except Exception:
+                pass
+
+
+log_formatter = logging.Formatter(
+    "%(asctime)s [%(levelname)s] %(message)s"
+)
+
 console = logging.StreamHandler()
 console.setLevel(logging.INFO)
+console.setFormatter(log_formatter)
 logging.getLogger().addHandler(console)
+
+if DISCORD_WEBHOOK_URL:
+    # URLが空ならハンドラー自体を登録せず、Discord通知を完全に無効化する。
+    discord = DiscordWebhookHandler(DISCORD_WEBHOOK_URL)
+    discord.setLevel(logging.INFO)
+    discord.setFormatter(log_formatter)
+    logging.getLogger().addHandler(discord)
 
 
 # =========================
@@ -97,6 +188,8 @@ class SingleInstanceLock:
         self.lock_file = open(lock_path, "w")
 
         try:
+            # ロックファイルの先頭1バイトを非待機モードでロックする。
+            # すでに別プロセスが保持していれば、待たずに多重起動として終了する。
             msvcrt.locking(
                 self.lock_file.fileno(),
                 msvcrt.LK_NBLCK,
@@ -111,6 +204,7 @@ class SingleInstanceLock:
 
     def __exit__(self, exc_type, exc, tb):
         try:
+            # 正常終了・例外終了のどちらでもロックを解放する。
             self.lock_file.seek(0)
 
             msvcrt.locking(
@@ -161,6 +255,8 @@ def init_db():
 def already_transferred(conn, path: Path) -> bool:
     stat = path.stat()
 
+    # パスだけでは同名ファイルの録り直しを区別できないため、サイズと更新日時も
+    # 一致し、かつ成功履歴がある場合だけ「転送済み」と判断する。
     row = conn.execute("""
         SELECT 1
         FROM transfer_history
@@ -223,6 +319,8 @@ def check_remote_available() -> bool:
         return False
 
     try:
+        # exists()だけではSMB共有の認証エラー等を検出できないため、実際に
+        # ディレクトリ列挙を1回行って読み取り可能か確認する。
         next(SOURCE_DIR.iterdir(), None)
         return True
 
@@ -247,10 +345,13 @@ def is_stable_ts_file(path: Path) -> bool:
 
     age = time.time() - path.stat().st_mtime
 
+    # 最終更新から設定時間が経過したものだけを録画完了済みとして扱う。
     return age >= MIN_AGE_SECONDS
 
 
 def get_related_files(ts_file: Path):
+    # TS本体と「sample.ts.err」のような付随ファイルを1グループとして扱い、
+    # 転送上限の計算やコピーをまとめて行う。
     files = [ts_file]
 
     for suffix in SIDECAR_SUFFIXES:
@@ -267,10 +368,32 @@ def group_total_size(files):
 
 
 def has_enough_free_space(required_bytes: int) -> bool:
-    usage = shutil.disk_usage(DEST_DIR)
+    if not DEST_DIR.exists():
+        logging.error(
+            f"destination directory not found: {DEST_DIR}"
+        )
+        return False
+
+    if not DEST_DIR.is_dir():
+        logging.error(
+            f"destination path is not a directory: {DEST_DIR}"
+        )
+        return False
+
+    try:
+        usage = shutil.disk_usage(DEST_DIR)
+
+    except OSError as e:
+        logging.error(
+            f"destination directory access failed: "
+            f"{DEST_DIR} : {e}"
+        )
+        return False
 
     free_after_copy = usage.free - required_bytes
 
+    # 現在の空き容量ではなく、今回のコピー完了後にも設定値以上の空きが
+    # 残るかどうかで転送可否を決める。
     return free_after_copy >= MIN_FREE_SPACE_BYTES
 
 
@@ -298,6 +421,8 @@ def select_groups_oldest(groups, limit_bytes):
 
 
 def select_groups_near_limit(groups, limit_bytes):
+    # まず大きいグループから貪欲に詰める。厳密な全組み合わせ探索を避け、
+    # ファイル数が多い場合でも短時間で上限に近い組み合わせを得る。
     groups = sorted(
         groups,
         key=lambda g: g["total_size"],
@@ -316,6 +441,8 @@ def select_groups_near_limit(groups, limit_bytes):
 
     improved = True
 
+    # まだ隙間へ収まる未選択グループがあれば、その中で最大のものを追加する。
+    # 追加できなくなった時点で選択を終了する。
     while improved:
         improved = False
 
@@ -359,6 +486,8 @@ def copy_with_limit(src: Path, dst: Path):
         dst.name + ".partial"
     )
 
+    # コピー途中のファイルを完成品と誤認しないよう、まず.partialへ書き込む。
+    # 前回の異常終了で残っていた.partialはリトライ開始前に削除する。
     if temp_dst.exists():
         temp_dst.unlink()
 
@@ -398,6 +527,8 @@ def copy_with_limit(src: Path, dst: Path):
                     copied += len(chunk)
 
                     if BANDWIDTH_LIMIT_BPS > 0:
+                        # コピー済みバイト数から本来かけるべき時間を計算し、
+                        # 実測時間が短ければ差分だけ待って平均速度を制限する。
                         expected_elapsed = (
                             copied / BANDWIDTH_LIMIT_BPS
                         )
@@ -412,6 +543,8 @@ def copy_with_limit(src: Path, dst: Path):
                             )
 
                 wf.flush()
+                # PythonのバッファだけでなくOSの書き込みキャッシュも反映させ、
+                # サイズ確認前にデータを確実に保存する。
                 os.fsync(wf.fileno())
 
             src_size = src.stat().st_size
@@ -424,6 +557,7 @@ def copy_with_limit(src: Path, dst: Path):
                     f"dst={dst_size}"
                 )
 
+            # サイズ一致を確認できたものだけ正式なファイル名へ置き換える。
             temp_dst.replace(dst)
 
             logging.info(
@@ -477,6 +611,7 @@ def move_one_file(
     try:
         copy_with_limit(src, dst)
 
+        # コピーとサイズ検証が完了してから元ファイルを削除する。
         if DELETE_SOURCE:
             src.unlink()
 
@@ -533,6 +668,7 @@ def main():
 
         for ts_file in ts_files:
 
+            # TS本体と付随ファイルをまとめ、グループ全体の容量で候補を判定する。
             related_files = get_related_files(
                 ts_file
             )
@@ -613,6 +749,7 @@ def main():
             try:
                 for src in related_files:
 
+                    # 転送元配下の相対パスを維持し、転送先にも同じ階層を作る。
                     relative = src.relative_to(
                         SOURCE_DIR
                     )
